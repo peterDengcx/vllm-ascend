@@ -14,6 +14,7 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm_ascend.device.device_config import is_950
 
 from .attention import get_flash_attention_metadata
+from .decode_fusions import is_decode_batch
 
 logger = init_logger(__name__)
 
@@ -416,14 +417,9 @@ class FlashHCLayer(HYV4HCLayer):
     def configure_decode_post(self):
         if not self.enable_ihc:
             return
-        enabled = get_current_vllm_config().additional_config.get("hy4flash_fused_ihc_pre_tail", False)
-        if not isinstance(enabled, bool):
-            raise ValueError("hy4flash_fused_ihc_pre_tail must be a boolean")
-        self.hc_pre.fuse_decode_tail = enabled
+        self.hc_pre.fuse_decode_tail = True
         if self.enable_ihc and is_950():
-            self.fuse_decode_post = get_current_vllm_config().additional_config.get("hy4flash_fused_ihc_post", True)
-            if not isinstance(self.fuse_decode_post, bool):
-                raise ValueError("hy4flash_fused_ihc_post must be a boolean")
+            self.fuse_decode_post = True
             self.cann_post_op = getattr(torch_npu, "npu_mhc_post", None)
             self.hc_pre.inverse_rms_workers = _decode_mean_workers(torch.npu.current_device())
 
@@ -462,5 +458,42 @@ class FlashHCLayer(HYV4HCLayer):
 
 
 class FlashHCHeadLayer(HYV4HCHeadLayer):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.register_buffer("_native_head_phi", None, persistent=False)
+        self.register_buffer("_native_head_alpha", None, persistent=False)
+        self.register_buffer("_native_head_bias", None, persistent=False)
+
+    def forward(self, x):
+        if (
+            is_decode_batch(get_flash_attention_metadata())
+            and is_950()
+            and x.device.type == "npu"
+            and x.dtype == torch.bfloat16
+            and x.ndim == 3
+            and x.shape[1:] == (4, 3072)
+            and x.is_contiguous()
+            and hasattr(torch_npu, "npu_mhc_pre")
+        ):
+            if self._native_head_phi is None:
+                weight = self.hc_head_fn.weight.detach().float()
+                alpha = self.hc_head_scale.detach().float()
+                bias = self.hc_head_base.detach().float()
+                # The head is exactly the pre half of iHC. Supply a zero post
+                # projection to reuse the native 2*n interface; post is unused.
+                self._native_head_phi = torch.cat((weight, torch.zeros_like(weight)), 0).contiguous()
+                self._native_head_alpha = torch.cat((alpha, torch.zeros_like(alpha)), 0).contiguous()
+                self._native_head_bias = torch.cat((bias, torch.zeros_like(bias)), 0).contiguous()
+            return torch_npu.npu_mhc_pre(
+                x,
+                self._native_head_phi,
+                self._native_head_alpha,
+                self._native_head_bias,
+                norm_eps=self.config.rms_norm_eps,
+                hc_eps=self.hc_eps,
+                inner_precise=0,
+            )[0]
+        return super().forward(x)
+
     def _inverse_rms(self, x: torch.Tensor) -> torch.Tensor:
         return _inverse_rms(x, self.config.rms_norm_eps)
